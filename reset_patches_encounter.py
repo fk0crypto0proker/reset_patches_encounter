@@ -34,11 +34,15 @@ PROFILE_NAME_SIZE = 32
 PROFILE_LEVEL_OFFSET = 0x22
 STEAMID64_MIN = 0x0110000100000000
 STEAMID64_MAX = STEAMID64_MIN + (1 << 32)
-ORIGIN_PROBE_START = 50_000
-ORIGIN_ZERO_RUN = 64
-ORIGIN_MIN_LEAD_ZEROS = 256
-ORIGIN_MIN_GAP = 63_000
-ORIGIN_MAX_GAP = 66_500
+# Version 262 slot layout after the variable-length GaItems table.
+GA_ITEMS_TO_PROJECTILES = 0x94CC
+PROJECTILES_TO_REGIONS = 0x62E7
+REGIONS_TO_ACQUIRED_ITEMS = 0x10B1
+ACQUIRED_ITEMS_SIZE = 8 + 7000 * 16
+TUTORIAL_HEADER = struct.pack("<II", 0x100AE, 0x400)
+TUTORIAL_DATA_SIZE = 0x408
+PRE_EVENT_FLAGS_SIZE = 0x1D
+EVENT_FLAGS_SIZE = 0x1BF99F
 FAMILY_WORLD_STATE_B = 117_192
 FAMILY_LEGACY_DUNGEON = 1_500_567
 FAMILY_LEGACY_DUNGEON_PICKUP = 1_500_442
@@ -419,27 +423,22 @@ def find_ga_items_end(slot: bytes | bytearray) -> int | None:
     return pos
 
 
-def find_flag_list_end(slot: bytes | bytearray, ga_end: int) -> int | None:
-    probe = ga_end + ORIGIN_PROBE_START
-    if probe + ORIGIN_MIN_LEAD_ZEROS > len(slot) or any(slot[probe:probe + ORIGIN_MIN_LEAD_ZEROS]):
+def find_event_flags_start(slot: bytes | bytearray, ga_end: int) -> int | None:
+    projectiles = ga_end + GA_ITEMS_TO_PROJECTILES
+    if projectiles + 4 > len(slot):
         return None
-    pos = probe
-    while pos < len(slot) and slot[pos] == 0:
-        pos += 1
-    if pos >= len(slot):
+    # The two variable-length sections store a count followed by fixed-width records.
+    regions = projectiles + 4 + u32(slot, projectiles) * 8 + PROJECTILES_TO_REGIONS
+    if regions + 4 > len(slot):
         return None
-    run = 0
-    while pos < len(slot):
-        if slot[pos] == 0:
-            run += 1
-            if run >= ORIGIN_ZERO_RUN:
-                end = pos + 1 - run
-                gap = end - ga_end
-                return end if ORIGIN_MIN_GAP <= gap <= ORIGIN_MAX_GAP else None
-        else:
-            run = 0
-        pos += 1
-    return None
+    acquired_items = regions + 4 + u32(slot, regions) * 4 + REGIONS_TO_ACQUIRED_ITEMS
+    tutorial = acquired_items + ACQUIRED_ITEMS_SIZE
+    event_flags = tutorial + TUTORIAL_DATA_SIZE + PRE_EVENT_FLAGS_SIZE
+    if event_flags + EVENT_FLAGS_SIZE > len(slot):
+        return None
+    if slot[tutorial:tutorial + len(TUTORIAL_HEADER)] != TUTORIAL_HEADER:
+        return None
+    return event_flags
 
 
 def set_bit(buf: bytearray, offset: int, bit: int, value: bool) -> tuple[int, int]:
@@ -485,19 +484,23 @@ def prepare_slot(data: bytes, slot_index: int) -> tuple[int, int, bytearray, dic
     ga_end = find_ga_items_end(slot)
     if ga_end is None:
         raise RepairError("无法定位 GaItems。/ Could not locate GaItems.")
-    origin = find_flag_list_end(slot, ga_end)
-    if origin is None:
-        raise RepairError("无法可靠定位旗标 family origin。/ Could not resolve the flag-family origin.")
+    event_flags = find_event_flags_start(slot, ga_end)
+    if event_flags is None:
+        raise RepairError(
+            "存档结构校验失败，无法定位事件旗标。/ Could not locate event flags from the slot layout."
+        )
+    # The world-state bank starts at EventFlags. Keep the historical origin for the map offsets.
+    origin = event_flags - FAMILY_WORLD_STATE_B
     families = {
         "origin": origin,
-        "world_state": resolve_family_base(slot, origin, FAMILY_WORLD_STATE_B),
+        "world_state": event_flags,
         "dungeon": resolve_family_base(slot, origin, FAMILY_LEGACY_DUNGEON),
         "dungeon_pickup": resolve_family_base(slot, origin, FAMILY_LEGACY_DUNGEON_PICKUP),
     }
     required_offsets = [families["world_state"] + flag_id // 8 for flag_id in SIMPLE_FLAGS]
     required_offsets.extend(map_flag_location(flag_id, origin)[0] for flag_id in MAP_FLAGS)
-    if any(not 0 <= offset < len(slot) for offset in required_offsets):
-        raise RepairError("Required flag positions are outside the save slot; stopped.")
+    if any(not event_flags <= offset < event_flags + EVENT_FLAGS_SIZE for offset in required_offsets):
+        raise RepairError("Required flag positions are outside the event flag block; stopped.")
     return record_start, slot_start, slot, families
 
 
